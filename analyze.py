@@ -1,383 +1,92 @@
+import json, os, time
+from datetime import datetime, timezone
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
 
-import json
-import os
-import time
-import urllib.request
-import urllib.parse
-import urllib.error
-from datetime import datetime
-from zoneinfo import ZoneInfo
+BASE='https://api.openligadb.de'
+TODAY=datetime.now(timezone.utc).astimezone().date().isoformat()
+# Only leagues with recognisable, documented OpenLigaDB shortcuts. Coverage varies by season.
+TARGETS={'bl1','bl2','bl3','PL','PD','SA','sl1','TSL','asl','Eredivisie','cl','el'}
+HEADERS={'User-Agent':'iy05ust-scanner/1.0 (GitHub Actions; public OpenLigaDB API)'}
 
-BASE_URL = "https://api.openligadb.de"
-
-SEASONS = [2026, 2025, 2024, 2023, 2022]
-MAX_HISTORY = 30
-MAX_MATCHES = 10
-MIN_RATE = 85
-MAX_TRACKED = 100
-
-ISTANBUL = ZoneInfo("Europe/Istanbul")
-
-
-def api_get(path):
-    url = BASE_URL + path
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "iy05-ust-scanner/2.0"}
-    )
-
-    time.sleep(1.1)
-
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(
-                request, timeout=40
-            ) as response:
-                return json.loads(
-                    response.read().decode("utf-8")
-                )
-        except urllib.error.HTTPError as error:
-            if error.code == 429 and attempt < 2:
-                time.sleep(10)
-                continue
-            print("HTTP ERROR:", error.code, url)
-            return []
-        except Exception as error:
-            print("REQUEST ERROR:", error)
-            return []
-
-    return []
-
-
-def get_available_leagues(season):
-    data = api_get(f"/getavailableleagues/{season}")
-    return data if isinstance(data, list) else []
-
-
-def get_match_data(shortcut, season):
-    try:
-        encoded = urllib.parse.quote(
-            str(shortcut), safe=""
-        )
-        data = api_get(
-            f"/getmatchdata/{encoded}/{season}"
-        )
-        return data if isinstance(data, list) else []
-    except Exception as error:
-        print("MATCH DATA ERROR:", shortcut, season, error)
-        return []
-
-
-def get_halftime_ids():
-    data = api_get("/getresulttypes")
-
-    if not isinstance(data, list):
-        return set()
-
-    return {
-        str(item["id"])
-        for item in data
-        if item.get("kind") == "HalfTime"
-        and item.get("id") is not None
-    }
-
-
-def get_halftime_score(match, halftime_ids):
-    for result in match.get("matchResults") or []:
-        kind = result.get("resultTypeKind")
-        result_id = str(result.get("resultTypeID", ""))
-
-        if kind == "HalfTime" or result_id in halftime_ids:
-            home = result.get("pointsTeam1")
-            away = result.get("pointsTeam2")
-
-            if home is not None and away is not None:
-                return int(home), int(away)
-
-    return None
-
-
-def get_match_date(match):
-    value = match.get("matchDateTime")
-
-    if not value:
-        return ""
-
-    try:
-        parsed = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
-        )
-
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=ISTANBUL)
-
-        return parsed.astimezone(ISTANBUL).date().isoformat()
-
-    except (ValueError, TypeError):
-        return str(value)[:10]
-
-
-def get_team_id(match, side):
-    return (match.get(side) or {}).get("teamInfoId")
-
-
-def get_team_name(match, side):
-    return (
-        (match.get(side) or {}).get("teamName")
-        or "Unknown"
-    )
-
-
-def calculate_rate(matches, selected_team_id, halftime_ids):
-    history = []
-
-    for match in matches:
-        if not match.get("matchIsFinished"):
-            continue
-
-        if selected_team_id not in [
-            get_team_id(match, "team1"),
-            get_team_id(match, "team2")
-        ]:
-            continue
-
-        score = get_halftime_score(match, halftime_ids)
-
-        if score is None:
-            continue
-
-        history.append({
-            "date": get_match_date(match),
-            "score": score
-        })
-
-    history.sort(
-        key=lambda item: item["date"],
-        reverse=True
-    )
-
-    history = history[:MAX_HISTORY]
-
-    if len(history) < MAX_HISTORY:
-        return None, len(history)
-
-    successful = sum(
-        1 for item in history
-        if sum(item["score"]) >= 1
-    )
-
-    return successful / MAX_HISTORY * 100, MAX_HISTORY
-
-
-def load_json(path, default):
-    try:
-        with open(path, "r", encoding="utf-8") as file:
-            return json.load(file)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
-
-
-def save_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(
-            data,
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
-
+def get_json(path):
+    req=Request(BASE+path,headers=HEADERS)
+    with urlopen(req,timeout=30) as r:
+        return json.loads(r.read().decode('utf-8'))
 
 def main():
-    today = datetime.now(ISTANBUL).date().isoformat()
-
-    print("Scanner date:", today)
-
-    halftime_ids = get_halftime_ids()
-
+    os.makedirs('data',exist_ok=True)
+    leagues=get_json('/getavailableleagues')
+    # Determine latest available season for each shortcut, then fetch up to 4 seasons.
+    by_shortcut={}
+    for l in leagues:
+        sc=l.get('leagueShortcut')
+        if sc in TARGETS:
+            try: season=int(l.get('leagueSeason'))
+            except (TypeError,ValueError): continue
+            by_shortcut.setdefault(sc,set()).add(season)
+    all_matches=[]; errors=[]; fetched=0
+    for sc,seasons in sorted(by_shortcut.items()):
+        for season in sorted(seasons,reverse=True)[:4]:
+            try:
+                rows=get_json(f'/getmatchdata/{sc}/{season}')
+                if isinstance(rows,list):
+                    all_matches.extend(rows); fetched+=1
+                time.sleep(1.05)
+            except Exception as e:
+                errors.append(f'{sc}/{season}: {type(e).__name__}')
+    # Determine the machine-readable halftime result type.
+    try:
+        result_types=get_json('/getresulttypes')
+        halftime_ids={x.get('id') for x in result_types if x.get('kind')=='HalfTime'}
+    except Exception:
+        halftime_ids=set()
     if not halftime_ids:
-        print("WARNING: HalfTime IDs unavailable.")
+        errors.append('HalfTime result type could not be identified; no picks generated.')
+    def ht_goals(m):
+        for r in (m.get('matchResults') or []):
+            if r.get('resultTypeID') in halftime_ids:
+                a=r.get('pointsTeam1'); b=r.get('pointsTeam2')
+                if isinstance(a,(int,float)) and isinstance(b,(int,float)): return int(a)+int(b)
+        return None
+    # Historical sample for each team, sorted newest first; only finished games with HT score.
+    team_games={}
+    for m in all_matches:
+        if not m.get('matchIsFinished'): continue
+        g=ht_goals(m)
+        if g is None: continue
+        dt=m.get('matchDateTimeUTC') or m.get('matchDateTime') or ''
+        for key in ('team1','team2'):
+            team=(m.get(key) or {}).get('teamName')
+            if team: team_games.setdefault(team,[]).append((dt,g))
+    for t in team_games: team_games[t].sort(key=lambda x:x[0],reverse=True)
+    fixtures=[]
+    seen=set()
+    for m in all_matches:
+        dt=m.get('matchDateTimeUTC') or m.get('matchDateTime') or ''
+        if not dt or dt[:10]!=TODAY or m.get('matchIsFinished'): continue
+        mid=m.get('matchID')
+        if mid in seen: continue
+        seen.add(mid)
+        h=(m.get('team1') or {}).get('teamName'); a=(m.get('team2') or {}).get('teamName')
+        if not h or not a: continue
+        hs=team_games.get(h,[])[:30]; as_=team_games.get(a,[])[:30]
+        if len(hs)<30 or len(as_)<30: continue
+        hr=sum(1 for _,g in hs if g>=1)/30*100
+        ar=sum(1 for _,g in as_ if g>=1)/30*100
+        # Simple transparent historical-frequency blend, not a calibrated probability.
+        score=round((hr+ar)/2,1)
+        fixtures.append({'id':mid,'date':dt,'league':m.get('leagueName'),'home':h,'away':a,'home_rate':round(hr,1),'away_rate':round(ar,1),'historical_rate':score,'sample_each':30,'odds':None,'odds_status':'OpenLigaDB oran sağlamıyor'})
+    fixtures.sort(key=lambda x:(-x['historical_rate'],x['date']))
+    picks=[x for x in fixtures if x['historical_rate']>=85][:10]
+    output={'updated_at':datetime.now(timezone.utc).isoformat(),'date':TODAY,'source':'OpenLigaDB','fixtures_scanned':len(seen),'history_matches_loaded':len(all_matches),'league_seasons_fetched':fetched,'halftime_result_type_found':bool(halftime_ids),'odds_available':False,'note':'historical_rate is the average of each team’s last 30 match first-half goal frequencies; it is not a calibrated future probability. Odds are unavailable and the 1.30 odds filter cannot be verified.','picks':picks,'errors':errors}
+    with open('data/latest.json','w',encoding='utf-8') as f: json.dump(output,f,ensure_ascii=False,indent=2)
+    print(f"Date: {TODAY}")
+    print(f"League seasons fetched: {fetched}")
+    print(f"Matches loaded: {len(all_matches)}")
+    print(f"Today's fixtures: {len(seen)}")
+    print(f"Selected matches: {len(picks)}")
+    print('Odds: unavailable from OpenLigaDB; minimum 1.30 cannot be checked.')
+    if errors: print('Warnings:', '; '.join(errors[:8]))
 
-    league_matches = {}
-    all_matches = {}
-
-    for season in SEASONS:
-        print("Loading leagues:", season)
-
-        leagues = get_available_leagues(season)
-
-        print("Leagues returned:", len(leagues))
-
-        for league in leagues:
-            shortcut = league.get("leagueShortcut")
-            season_value = league.get("leagueSeason", season)
-            name = league.get("leagueName") or "Unknown"
-
-            if not shortcut:
-                continue
-
-            key = str(shortcut)
-
-            if key not in league_matches:
-                league_matches[key] = {
-                    "name": name,
-                    "matches": []
-                }
-
-            matches = get_match_data(
-                shortcut, season_value
-            )
-
-            league_matches[key]["matches"].extend(matches)
-
-            for match in matches:
-                match_id = match.get("matchID")
-
-                if match_id is not None:
-                    all_matches[str(match_id)] = match
-
-    print("Leagues found:", len(league_matches))
-    print("Total fixtures:", len(all_matches))
-
-    candidates = []
-
-    for shortcut, league in league_matches.items():
-        matches = league["matches"]
-
-        for match in matches:
-            if get_match_date(match) != today:
-                continue
-
-            home_id = get_team_id(match, "team1")
-            away_id = get_team_id(match, "team2")
-
-            if not home_id or not away_id:
-                continue
-
-            home_rate, home_count = calculate_rate(
-                matches, home_id, halftime_ids
-            )
-
-            away_rate, away_count = calculate_rate(
-                matches, away_id, halftime_ids
-            )
-
-            if home_rate is None or away_rate is None:
-                continue
-
-            combined = (home_rate + away_rate) / 2
-
-            if home_rate < MIN_RATE or away_rate < MIN_RATE:
-                continue
-
-            candidates.append({
-                "match_id": match.get("matchID"),
-                "date": today,
-                "league": league["name"],
-                "home": get_team_name(match, "team1"),
-                "away": get_team_name(match, "team2"),
-                "home_rate": round(home_rate, 1),
-                "away_rate": round(away_rate, 1),
-                "combined_rate": round(combined, 1),
-                "home_sample": home_count,
-                "away_sample": away_count,
-                "market": "First Half Over 0.5",
-                "odds": None,
-                "status": "pending"
-            })
-
-    candidates.sort(
-        key=lambda item: item["combined_rate"],
-        reverse=True
-    )
-
-    candidates = candidates[:MAX_MATCHES]
-
-    print("Selected matches:", len(candidates))
-
-    tracking = load_json("data/tracking.json", [])
-
-    tracked_ids = {
-        str(item["match_id"])
-        for item in tracking
-    }
-
-    for item in candidates:
-        match_id = str(item["match_id"])
-
-        if (
-            match_id not in tracked_ids
-            and len(tracking) < MAX_TRACKED
-        ):
-            tracking.append(item)
-            tracked_ids.add(match_id)
-
-    for item in tracking:
-        if item.get("status") != "pending":
-            continue
-
-        match = all_matches.get(str(item["match_id"]))
-
-        if not match or not match.get("matchIsFinished"):
-            continue
-
-        score = get_halftime_score(match, halftime_ids)
-
-        if score is None:
-            continue
-
-        item["halftime_score"] = (
-            f"{score[0]}-{score[1]}"
-        )
-
-        item["status"] = (
-            "won" if sum(score) >= 1 else "lost"
-        )
-
-    wins = sum(
-        1 for item in tracking
-        if item.get("status") == "won"
-    )
-
-    losses = sum(
-        1 for item in tracking
-        if item.get("status") == "lost"
-    )
-
-    completed = wins + losses
-
-    summary = {
-        "date": today,
-        "market": "First Half Over 0.5",
-        "minimum_historical_rate": MIN_RATE,
-        "history_matches_per_team": MAX_HISTORY,
-        "maximum_daily_matches": MAX_MATCHES,
-        "candidates": candidates,
-        "tracking": {
-            "total_selections": len(tracking),
-            "completed": completed,
-            "wins": wins,
-            "losses": losses,
-            "win_rate": round(
-                wins / completed * 100, 1
-            ) if completed else None
-        },
-        "notice": (
-            "Historical frequency is not a calibrated "
-            "prediction. OpenLigaDB does not provide "
-            "betting odds."
-        )
-    }
-
-    save_json("data/analysis.json", summary)
-    save_json("data/tracking.json", tracking)
-
-    print("Analysis completed:", len(candidates))
-    print("Tracking completed:", completed)
-    print("Tracking wins:", wins)
-    print("Tracking losses:", losses)
-
-
-if __name__ == "__main__":
-    main()
+if __name__=='__main__': main()
