@@ -1,0 +1,16 @@
+{
+  "date": "2026-12-25",
+  "market": "First Half Over 0.5",
+  "minimum_historical_rate": 85,
+  "history_matches_per_team": 30,
+  "maximum_daily_matches": 10,
+  "candidates": [],
+  "tracking": {
+    "total_selections": 0,
+    "completed": 0,
+    "wins": 0,
+    "losses": 0,
+    "win_rate": null
+  },
+  "notice": "Historical frequency is not a calibrated prediction. OpenLigaDB does not provide betting odds."
+}
