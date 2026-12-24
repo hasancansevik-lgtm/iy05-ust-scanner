@@ -1,0 +1,193 @@
+
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#101827">
+<title>İY 0.5 Üst Scanner</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#101827;color:#f1f5f9;font-family:Arial,sans-serif}
+header{padding:25px 18px;background:#172337;border-bottom:1px solid #29384d}
+h1{font-size:23px;margin:0 0 7px}
+.sub{color:#9caec4;font-size:13px}
+main{padding:17px;max-width:850px;margin:auto}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:12px}
+.card{background:#1c2a3e;border:1px solid #304158;border-radius:12px;padding:16px}
+.card small{color:#9caec4}
+.number{font-size:26px;font-weight:bold;margin-top:8px}
+h2{font-size:18px;margin:25px 0 12px}
+.match{background:#1c2a3e;border:1px solid #304158;border-radius:12px;padding:15px;margin-bottom:12px}
+.teams{font-size:17px;font-weight:bold;margin-bottom:10px}
+.league{font-size:12px;color:#9caec4;margin-bottom:9px}
+.rate{display:flex;justify-content:space-between;gap:8px;font-size:13px;color:#cbd5e1}
+.pill{display:inline-block;padding:5px 9px;border-radius:20px;background:#263d54;color:#b9e4ff;font-size:12px;margin-top:12px}
+button{background:#2878e8;color:white;border:0;border-radius:9px;padding:12px 18px;font-size:14px;font-weight:bold}
+button:active{opacity:.8}
+#status{color:#aabbd0;font-size:13px;margin:14px 0}
+.empty{padding:22px;text-align:center;color:#aabbd0;background:#1c2a3e;border-radius:12px}
+footer{padding:25px 5px;color:#8293a9;font-size:12px;line-height:1.6}
+</style>
+</head>
+<body>
+<header>
+<h1>⚽ İY 0.5 ÜST SCANNER</h1>
+<div class="sub">Günlük futbol istatistik tarayıcısı</div>
+</header>
+
+<main>
+<button onclick="loadData()">↻ Verileri yenile</button>
+<div id="status">Veriler yükleniyor...</div>
+
+<div class="stats">
+<div class="card">
+<small>Bugünkü adaylar</small>
+<div class="number" id="candidateCount">-</div>
+</div>
+<div class="card">
+<small>Takip edilen maçlar</small>
+<div class="number" id="trackedCount">-</div>
+</div>
+<div class="card">
+<small>Tamamlanan maçlar</small>
+<div class="number" id="completedCount">-</div>
+</div>
+<div class="card">
+<small>Gerçekleşen başarı oranı</small>
+<div class="number" id="winRate">-</div>
+</div>
+</div>
+
+<h2>📋 Günün maçları</h2>
+<div id="matches">
+<div class="empty">Veriler bekleniyor...</div>
+</div>
+
+<h2>📊 Takip istatistikleri</h2>
+<div class="stats">
+<div class="card">
+<small>Kazanan</small>
+<div class="number" id="wins">-</div>
+</div>
+<div class="card">
+<small>Kaybeden</small>
+<div class="number" id="losses">-</div>
+</div>
+</div>
+
+<footer>
+Son güncelleme: <span id="updated">-</span><br>
+Geçmiş maç istatistikleri gelecek sonuçları garanti etmez. Bahis oranları bu veri kaynağında bulunmamaktadır.
+</footer>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function addText(parent, tag, text, className) {
+  const el = document.createElement(tag);
+  el.textContent = text ?? "";
+  if (className) el.className = className;
+  parent.appendChild(el);
+  return el;
+}
+
+async function loadData() {
+  $("status").textContent = "Veriler yükleniyor...";
+  try {
+    const response = await fetch(
+      "./data/analysis.json?v=" + Date.now(),
+      {cache:"no-store"}
+    );
+
+    if (!response.ok) {
+      throw new Error("Veri dosyası bulunamadı: " + response.status);
+    }
+
+    const data = await response.json();
+    const candidates = Array.isArray(data)
+      ? data
+      : (data.candidates || []);
+
+    const tracking = Array.isArray(data)
+      ? []
+      : (data.tracking || {});
+
+    $("candidateCount").textContent = candidates.length;
+    $("trackedCount").textContent =
+      tracking.total_selections ?? "-";
+    $("completedCount").textContent =
+      tracking.completed ?? "-";
+    $("winRate").textContent =
+      tracking.win_rate == null
+        ? "-"
+        : tracking.win_rate + "%";
+    $("wins").textContent = tracking.wins ?? "-";
+    $("losses").textContent = tracking.losses ?? "-";
+    $("updated").textContent = data.date || "-";
+
+    const container = $("matches");
+    container.replaceChildren();
+
+    if (candidates.length === 0) {
+      addText(
+        container,
+        "div",
+        "Bugün kriterlere uyan maç bulunamadı.",
+        "empty"
+      );
+    } else {
+      candidates.forEach(match => {
+        const card = addText(container, "div", "", "match");
+
+        addText(card, "div", match.league, "league");
+        addText(
+          card,
+          "div",
+          (match.home || "Ev sahibi") + " - " +
+          (match.away || "Deplasman"),
+          "teams"
+        );
+
+        const rates = addText(card, "div", "", "rate");
+        addText(
+          rates,
+          "span",
+          "Ev sahibi: " + match.home_rate + "%"
+        );
+        addText(
+          rates,
+          "span",
+          "Deplasman: " + match.away_rate + "%"
+        );
+
+        addText(
+          card,
+          "div",
+          "Ortalama geçmiş oran: " +
+          match.combined_rate + "%",
+          "pill"
+        );
+      });
+    }
+
+    $("status").textContent =
+      "Veriler başarıyla yüklendi.";
+
+  } catch (error) {
+    $("status").textContent = "Veri yüklenemedi: " + error.message;
+    $("matches").replaceChildren();
+    addText(
+      $("matches"),
+      "div",
+      "Henüz analiz verisi bulunamadı. GitHub Actions çalışmasını kontrol edin.",
+      "empty"
+    );
+  }
+}
+
+loadData();
+</script>
+</body>
+</html>
