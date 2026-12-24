@@ -1,0 +1,13 @@
+{
+  "updated_at": "2026-12-24T23:53:21.559801+00:00",
+  "date": "2026-12-24",
+  "source": "OpenLigaDB",
+  "fixtures_scanned": 0,
+  "history_matches_loaded": 9631,
+  "league_seasons_fetched": 37,
+  "halftime_result_type_found": true,
+  "odds_available": false,
+  "note": "historical_rate is the average of each team’s last 30 match first-half goal frequencies; it is not a calibrated future probability. Odds are unavailable and the 1.30 odds filter cannot be verified.",
+  "picks": [],
+  "errors": []
+}
