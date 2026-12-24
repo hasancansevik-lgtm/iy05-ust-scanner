@@ -1,64 +1,66 @@
+
 import json
 import os
 import time
 import urllib.request
+import urllib.parse
 import urllib.error
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 BASE_URL = "https://api.openligadb.de"
 
-SEASONS = [2026, 2025, 2024]
+SEASONS = [2026, 2025, 2024, 2023, 2022]
 MAX_HISTORY = 30
 MAX_MATCHES = 10
 MIN_RATE = 85
 MAX_TRACKED = 100
 
-TARGET_LEAGUES = [
-    "bundesliga",
-    "premier league",
-    "la liga",
-    "laliga",
-    "serie a",
-    "süper lig",
-    "super lig",
-    "ligue 1",
-    "champions league",
-    "europa league"
-]
+ISTANBUL = ZoneInfo("Europe/Istanbul")
 
 
 def api_get(path):
     url = BASE_URL + path
-
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "iy05-ust-scanner/1.0"}
+        headers={"User-Agent": "iy05-ust-scanner/2.0"}
     )
 
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read().decode("utf-8"))
+    time.sleep(1.1)
+
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(
+                request, timeout=40
+            ) as response:
+                return json.loads(
+                    response.read().decode("utf-8")
+                )
+        except urllib.error.HTTPError as error:
+            if error.code == 429 and attempt < 2:
+                time.sleep(10)
+                continue
+            print("HTTP ERROR:", error.code, url)
+            return []
+        except Exception as error:
+            print("REQUEST ERROR:", error)
+            return []
+
+    return []
 
 
 def get_available_leagues(season):
-    try:
-        data = api_get(f"/getavailableleagues/{season}")
-        return data if isinstance(data, list) else []
-    except Exception as error:
-        print("LEAGUE ERROR:", season, error)
-        return []
-
-
-def is_target_league(name):
-    name = (name or "").lower()
-    return any(term in name for term in TARGET_LEAGUES)
+    data = api_get(f"/getavailableleagues/{season}")
+    return data if isinstance(data, list) else []
 
 
 def get_match_data(shortcut, season):
     try:
-        time.sleep(0.25)
+        encoded = urllib.parse.quote(
+            str(shortcut), safe=""
+        )
         data = api_get(
-            f"/getmatchdata/{shortcut}/{season}"
+            f"/getmatchdata/{encoded}/{season}"
         )
         return data if isinstance(data, list) else []
     except Exception as error:
@@ -67,33 +69,25 @@ def get_match_data(shortcut, season):
 
 
 def get_halftime_ids():
-    try:
-        data = api_get("/getresulttypes")
-        return {
-            str(item["id"])
-            for item in data
-            if item.get("kind") == "HalfTime"
-        }
-    except Exception as error:
-        print("RESULT TYPE ERROR:", error)
+    data = api_get("/getresulttypes")
+
+    if not isinstance(data, list):
         return set()
+
+    return {
+        str(item["id"])
+        for item in data
+        if item.get("kind") == "HalfTime"
+        and item.get("id") is not None
+    }
 
 
 def get_halftime_score(match, halftime_ids):
     for result in match.get("matchResults") or []:
-        result_type = str(result.get("resultTypeID", ""))
-        result_name = (
-            result.get("resultName") or ""
-        ).lower()
+        kind = result.get("resultTypeKind")
+        result_id = str(result.get("resultTypeID", ""))
 
-        is_halftime = (
-            result_type in halftime_ids
-            or "halbzeit" in result_name
-            or "half-time" in result_name
-            or "halftime" in result_name
-        )
-
-        if is_halftime:
+        if kind == "HalfTime" or result_id in halftime_ids:
             home = result.get("pointsTeam1")
             away = result.get("pointsTeam2")
 
@@ -103,22 +97,35 @@ def get_halftime_score(match, halftime_ids):
     return None
 
 
-def team_id(match, side):
-    team = match.get(side) or {}
-    return team.get("teamInfoId")
-
-
-def team_name(match, side):
-    team = match.get(side) or {}
-    return team.get("teamName", "Unknown")
-
-
-def match_date(match):
+def get_match_date(match):
     value = match.get("matchDateTime")
+
     if not value:
         return ""
 
-    return value[:10]
+    try:
+        parsed = datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=ISTANBUL)
+
+        return parsed.astimezone(ISTANBUL).date().isoformat()
+
+    except (ValueError, TypeError):
+        return str(value)[:10]
+
+
+def get_team_id(match, side):
+    return (match.get(side) or {}).get("teamInfoId")
+
+
+def get_team_name(match, side):
+    return (
+        (match.get(side) or {}).get("teamName")
+        or "Unknown"
+    )
 
 
 def calculate_rate(matches, selected_team_id, halftime_ids):
@@ -128,10 +135,10 @@ def calculate_rate(matches, selected_team_id, halftime_ids):
         if not match.get("matchIsFinished"):
             continue
 
-        home_id = team_id(match, "team1")
-        away_id = team_id(match, "team2")
-
-        if selected_team_id not in [home_id, away_id]:
+        if selected_team_id not in [
+            get_team_id(match, "team1"),
+            get_team_id(match, "team2")
+        ]:
             continue
 
         score = get_halftime_score(match, halftime_ids)
@@ -140,7 +147,7 @@ def calculate_rate(matches, selected_team_id, halftime_ids):
             continue
 
         history.append({
-            "date": match_date(match),
+            "date": get_match_date(match),
             "score": score
         })
 
@@ -156,7 +163,7 @@ def calculate_rate(matches, selected_team_id, halftime_ids):
 
     successful = sum(
         1 for item in history
-        if item["score"][0] + item["score"][1] >= 1
+        if sum(item["score"]) >= 1
     )
 
     return successful / MAX_HISTORY * 100, MAX_HISTORY
@@ -183,29 +190,34 @@ def save_json(path, data):
 
 
 def main():
-    today = datetime.now(
-        ZoneInfo("Europe/Istanbul")
-    ).date().isoformat()
+    today = datetime.now(ISTANBUL).date().isoformat()
+
+    print("Scanner date:", today)
 
     halftime_ids = get_halftime_ids()
 
     if not halftime_ids:
-        print("WARNING: HalfTime result type not confirmed.")
+        print("WARNING: HalfTime IDs unavailable.")
 
     league_matches = {}
-    all_matches_by_id = {}
+    all_matches = {}
 
     for season in SEASONS:
+        print("Loading leagues:", season)
+
         leagues = get_available_leagues(season)
 
-        for league in leagues:
-            name = league.get("leagueName", "")
-            shortcut = league.get("leagueShortcut", "")
+        print("Leagues returned:", len(leagues))
 
-            if not shortcut or not is_target_league(name):
+        for league in leagues:
+            shortcut = league.get("leagueShortcut")
+            season_value = league.get("leagueSeason", season)
+            name = league.get("leagueName") or "Unknown"
+
+            if not shortcut:
                 continue
 
-            key = shortcut
+            key = str(shortcut)
 
             if key not in league_matches:
                 league_matches[key] = {
@@ -213,17 +225,20 @@ def main():
                     "matches": []
                 }
 
-            matches = get_match_data(shortcut, season)
+            matches = get_match_data(
+                shortcut, season_value
+            )
 
             league_matches[key]["matches"].extend(matches)
 
             for match in matches:
                 match_id = match.get("matchID")
-                if match_id:
-                    all_matches_by_id[str(match_id)] = match
+
+                if match_id is not None:
+                    all_matches[str(match_id)] = match
 
     print("Leagues found:", len(league_matches))
-    print("Total fixtures:", len(all_matches_by_id))
+    print("Total fixtures:", len(all_matches))
 
     candidates = []
 
@@ -231,11 +246,11 @@ def main():
         matches = league["matches"]
 
         for match in matches:
-            if match_date(match) != today:
+            if get_match_date(match) != today:
                 continue
 
-            home_id = team_id(match, "team1")
-            away_id = team_id(match, "team2")
+            home_id = get_team_id(match, "team1")
+            away_id = get_team_id(match, "team2")
 
             if not home_id or not away_id:
                 continue
@@ -258,10 +273,10 @@ def main():
 
             candidates.append({
                 "match_id": match.get("matchID"),
-                "date": match_date(match),
+                "date": today,
                 "league": league["name"],
-                "home": team_name(match, "team1"),
-                "away": team_name(match, "team2"),
+                "home": get_team_name(match, "team1"),
+                "away": get_team_name(match, "team2"),
                 "home_rate": round(home_rate, 1),
                 "away_rate": round(away_rate, 1),
                 "combined_rate": round(combined, 1),
@@ -291,7 +306,10 @@ def main():
     for item in candidates:
         match_id = str(item["match_id"])
 
-        if match_id not in tracked_ids and len(tracking) < MAX_TRACKED:
+        if (
+            match_id not in tracked_ids
+            and len(tracking) < MAX_TRACKED
+        ):
             tracking.append(item)
             tracked_ids.add(match_id)
 
@@ -299,7 +317,7 @@ def main():
         if item.get("status") != "pending":
             continue
 
-        match = all_matches_by_id.get(str(item["match_id"]))
+        match = all_matches.get(str(item["match_id"]))
 
         if not match or not match.get("matchIsFinished"):
             continue
@@ -309,13 +327,24 @@ def main():
         if score is None:
             continue
 
-        item["halftime_score"] = f"{score[0]}-{score[1]}"
-        item["status"] = (
-            "won" if score[0] + score[1] >= 1 else "lost"
+        item["halftime_score"] = (
+            f"{score[0]}-{score[1]}"
         )
 
-    wins = sum(1 for item in tracking if item["status"] == "won")
-    losses = sum(1 for item in tracking if item["status"] == "lost")
+        item["status"] = (
+            "won" if sum(score) >= 1 else "lost"
+        )
+
+    wins = sum(
+        1 for item in tracking
+        if item.get("status") == "won"
+    )
+
+    losses = sum(
+        1 for item in tracking
+        if item.get("status") == "lost"
+    )
+
     completed = wins + losses
 
     summary = {
@@ -330,12 +359,14 @@ def main():
             "completed": completed,
             "wins": wins,
             "losses": losses,
-            "win_rate": round(wins / completed * 100, 1)
-            if completed else None
+            "win_rate": round(
+                wins / completed * 100, 1
+            ) if completed else None
         },
         "notice": (
-            "Historical frequency is not a calibrated prediction. "
-            "OpenLigaDB does not provide betting odds."
+            "Historical frequency is not a calibrated "
+            "prediction. OpenLigaDB does not provide "
+            "betting odds."
         )
     }
 
